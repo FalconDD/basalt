@@ -267,10 +267,60 @@ int q8_section(cudaStream_t s) {
     return bad;
 }
 
+// hc_post_pre_rms_norm (with and without a second output row) and hc_post's f2 against add, hc_post and
+// hc_pre_rms_norm: the same bits, at a prompt chunk's row count.
+int hc_fused_section(cudaStream_t s) {
+    using namespace basalt::kernels;
+    constexpr int n = 4096, T = 37;
+    std::mt19937 rng(23);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    const size_t R = (size_t) T * n, X = R * kHcMult;
+    std::vector<float> hf(R), hg(R), hsum(R), hx(X), hc((size_t) T * kHcCoef), hw(n);
+    for (auto& v : hf) v = nd(rng);
+    for (auto& v : hg) v = nd(rng);
+    for (size_t i = 0; i < R; ++i) hsum[i] = hf[i] + hg[i];
+    for (auto& v : hx) v = nd(rng);
+    for (auto& v : hc) v = 0.5f + 0.25f * nd(rng);
+    for (auto& v : hw) v = 1.f + 0.1f * nd(rng);
+    const auto up = [&](const std::vector<float>& h) {
+        float* p = nullptr;
+        check(cudaMalloc(&p, h.size() * 4), "alloc");
+        check(cudaMemcpy(p, h.data(), h.size() * 4, cudaMemcpyHostToDevice), "up");
+        return p;
+    };
+    const auto down = [&](const float* p, size_t cnt) {
+        std::vector<float> h(cnt);
+        check(cudaMemcpy(h.data(), p, cnt * 4, cudaMemcpyDeviceToHost), "down");
+        return h;
+    };
+    float *f = up(hf), *g = up(hg), *sum = up(hsum), *x = up(hx), *c = up(hc), *w = up(hw);
+    float *xo1, *xo2, *cur1, *cur2, *o1, *o2;
+    for (float** p : {&xo1, &xo2}) check(cudaMalloc(p, X * 4), "alloc");
+    for (float** p : {&cur1, &cur2, &o1, &o2}) check(cudaMalloc(p, R * 4), "alloc");
+    int bad = 0;
+    for (int with_g : {0, 1}) {
+        hc_post(with_g ? sum : f, x, c, kHcCoef, T, n, xo1, s);
+        hc_pre_rms_norm(xo1, c, kHcCoef, w, T, n, 1e-6f, cur1, o1, s);
+        hc_post_pre_rms_norm(f, with_g ? g : nullptr, x, c, kHcCoef, w, T, n, 1e-6f, xo2, cur2, o2, s);
+        check(cudaStreamSynchronize(s), "fused");
+        const bool same = down(xo1, X) == down(xo2, X) && down(cur1, R) == down(cur2, R) && down(o1, R) == down(o2, R);
+        std::printf("hc_post_pre_rms_norm T=%d%s: %s\n", T, with_g ? " (f + f2)" : "", same ? "same bits" : "DIFFERS");
+        bad += !same;
+    }
+    hc_post(f, x, c, kHcCoef, T, n, xo2, s, nullptr, g);
+    hc_post(sum, x, c, kHcCoef, T, n, xo1, s);
+    check(cudaStreamSynchronize(s), "f2");
+    const bool same = down(xo1, X) == down(xo2, X);
+    std::printf("hc_post with f2 T=%d: %s\n", T, same ? "same bits as add then hc_post" : "DIFFERS");
+    bad += !same;
+    for (float* p : {f, g, sum, x, c, w, xo1, xo2, cur1, cur2, o1, o2}) cudaFree(p);
+    return bad;
+}
+
 int main() {
     cudaStream_t s;
     check(cudaStreamCreate(&s), "stream");
-    const int bad = layernorm_section(s) + hc_section(s) + q8_section(s);
+    const int bad = layernorm_section(s) + hc_section(s) + q8_section(s) + hc_fused_section(s);
     if (bad != 0) {
         std::printf("\nrow_norm_parity: FAILED. %d case(s) differ.\n", bad);
         return 1;

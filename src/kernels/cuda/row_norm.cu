@@ -133,6 +133,63 @@ hc_pre_rms_norm_kernel(const float* __restrict__ x, const float* __restrict__ pr
     rms_scale_store(v, n, w, eps, out + (size_t) t * n, red, q8 ? q8 + (size_t) t * (n / 32) : nullptr);
 }
 
+// Stage: hc_post into four streams, their collapse with the coefficients' pre, and the norm of that row, one token a
+// block: every value the bits of hc_post then hc_pre_rms_norm, whose 256-thread column layout and sum order this block
+// keeps. With f2, the sublayer output is f + f2 (the add's bits).
+__global__ void __launch_bounds__(kThreads)
+hc_post_pre_rms_norm_kernel(const float* __restrict__ f, const float* __restrict__ f2, const float* __restrict__ x,
+                            const float* __restrict__ coef, int coef_stride, const float* __restrict__ w, int n, float eps,
+                            float* __restrict__ xo, float* __restrict__ cur, float* __restrict__ out,
+                            Q81Fm* __restrict__ q8) {
+    __shared__ float red[kThreads / 32];
+    const int t = blockIdx.x, n4 = n >> 2;
+    const float* c = coef + (size_t) t * coef_stride;
+    float cf[kHcCoef];
+#pragma unroll
+    for (int k = 0; k < kHcCoef; ++k) cf[k] = c[k];
+    const float4* fv = reinterpret_cast<const float4*>(f + (size_t) t * n);
+    const float4* f2v = f2 ? reinterpret_cast<const float4*>(f2 + (size_t) t * n) : nullptr;
+    const float4* xv = reinterpret_cast<const float4*>(x + (size_t) t * kHcMult * n);
+    float4* ov = reinterpret_cast<float4*>(xo + (size_t) t * kHcMult * n);
+    float4 v[kMaxVec];
+#pragma unroll
+    for (int k = 0; k < kMaxVec; ++k) {
+        const int i = threadIdx.x + k * kThreads;
+        if (i < n4) {
+            float4 fi = fv[i];
+            if (f2v) {
+                const float4 g = f2v[i];
+                fi = make_float4(fi.x + g.x, fi.y + g.y, fi.z + g.z, fi.w + g.w);
+            }
+            float4 xs[kHcMult];
+#pragma unroll
+            for (int s = 0; s < kHcMult; ++s) xs[s] = xv[(size_t) s * n4 + i];
+            float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+            for (int d = 0; d < kHcMult; ++d) {
+                const float post = cf[4 + d];
+                float4 o = make_float4(fi.x * post, fi.y * post, fi.z * post, fi.w * post);
+#pragma unroll
+                for (int s = 0; s < kHcMult; ++s) {
+                    const float cm = cf[8 + s * 4 + d];
+                    o.x = fmaf(xs[s].x, cm, o.x); o.y = fmaf(xs[s].y, cm, o.y);
+                    o.z = fmaf(xs[s].z, cm, o.z); o.w = fmaf(xs[s].w, cm, o.w);
+                }
+                ov[(size_t) d * n4 + i] = o;
+                const float p = cf[d];
+                if (d == 0) acc = make_float4(o.x * p, o.y * p, o.z * p, o.w * p);
+                else {
+                    acc.x = fmaf(o.x, p, acc.x); acc.y = fmaf(o.y, p, acc.y);
+                    acc.z = fmaf(o.z, p, acc.z); acc.w = fmaf(o.w, p, acc.w);
+                }
+            }
+            v[k] = acc;
+            reinterpret_cast<float4*>(cur + (size_t) t * n)[i] = acc;
+        }
+    }
+    rms_scale_store(v, n, w, eps, out + (size_t) t * n, red, q8 ? q8 + (size_t) t * (n / 32) : nullptr);
+}
+
 // One thread a row, in double and in index order: the arithmetic of the host loop this replaced, term for term.
 __global__ void layernorm_affine_rows_kernel(const float* __restrict__ x, const float* __restrict__ w,
                                             const float* __restrict__ b, int n_tokens, int n, float eps,
@@ -172,6 +229,16 @@ void hc_pre_rms_norm(const float* x, const float* pre, int pre_stride, const flo
     check_geometry(n, q8);
     hc_pre_rms_norm_kernel<<<n_tokens, kThreads, 0, (cudaStream_t) stream>>>(x, pre, pre_stride, w, n, eps, cur, out,
                                                                             (Q81Fm*) q8);
+    if (!stream) cudaStreamSynchronize(nullptr);
+}
+
+void hc_post_pre_rms_norm(const float* f, const float* f2, const float* x, const float* coef, int coef_stride,
+                          const float* w, int n_tokens, int n, float eps, float* xo, float* cur, float* out, void* stream,
+                          void* q8) {
+    check_geometry(n, q8);
+    if (n_tokens <= 0) return;
+    hc_post_pre_rms_norm_kernel<<<n_tokens, kThreads, 0, (cudaStream_t) stream>>>(f, f2, x, coef, coef_stride, w, n, eps,
+                                                                                 xo, cur, out, (Q81Fm*) q8);
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 

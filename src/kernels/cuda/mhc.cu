@@ -460,12 +460,16 @@ __global__ void hc_pre_kernel(const float* __restrict__ x, const float* __restri
 
 // Stage: one float4 column of one token, all four destination streams.
 template<bool Collapse>
-__device__ __forceinline__ void hc_post_col(const float* __restrict__ f, const float* __restrict__ x,
+__device__ __forceinline__ void hc_post_col(const float* __restrict__ f, const float* __restrict__ f2, const float* __restrict__ x,
                                             const float* __restrict__ coef, int n_embd, int i,
                                             float* __restrict__ out, float* __restrict__ collapsed) {
     float4 acc{};
     const int n4 = n_embd >> 2;
-    const float4 fv = reinterpret_cast<const float4*>(f)[i];
+    float4 fv = reinterpret_cast<const float4*>(f)[i];
+    if (f2) {   // the sublayer output as a sum of two rows: the add's bits
+        const float4 g = reinterpret_cast<const float4*>(f2)[i];
+        fv = make_float4(fv.x + g.x, fv.y + g.y, fv.z + g.z, fv.w + g.w);
+    }
     float4 xs[kHcMult];
 #pragma unroll
     for (int s = 0; s < kHcMult; ++s) xs[s] = reinterpret_cast<const float4*>(x)[(size_t) s * n4 + i];
@@ -493,12 +497,12 @@ __device__ __forceinline__ void hc_post_col(const float* __restrict__ f, const f
 }
 
 template<bool Collapse>
-__global__ void hc_post_kernel(const float* __restrict__ f, const float* __restrict__ x,
+__global__ void hc_post_kernel(const float* __restrict__ f, const float* __restrict__ f2, const float* __restrict__ x,
                                const float* __restrict__ coef, int coef_stride, int n_embd, float* __restrict__ out, float* __restrict__ collapsed) {
     const int t = blockIdx.y;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (n_embd >> 2)) return;
-    hc_post_col<Collapse>(f + (size_t) t * n_embd, x + (size_t) t * kHcMult * n_embd, coef + (size_t) t * coef_stride, n_embd,
+    hc_post_col<Collapse>(f + (size_t) t * n_embd, f2 ? f2 + (size_t) t * n_embd : nullptr, x + (size_t) t * kHcMult * n_embd, coef + (size_t) t * coef_stride, n_embd,
                 i, out + (size_t) t * kHcMult * n_embd, Collapse ? collapsed + (size_t) t * n_embd : nullptr);
 }
 
@@ -563,13 +567,13 @@ void hc_pre(const float* x, const float* pre, int pre_stride, int n_tokens, int 
 }
 
 void hc_post(const float* f, const float* x, const float* coef, int coef_stride, int n_tokens, int n_embd,
-             float* out, void* stream, float* collapsed) {
+             float* out, void* stream, float* collapsed, const float* f2) {
     const int n4 = n_embd / 4;
     const dim3 grid((n4 + 127) / 128, n_tokens);
     if (collapsed)
-        hc_post_kernel<true><<<grid, 128, 0, (cudaStream_t) stream>>>(f, x, coef, coef_stride, n_embd, out, collapsed);
+        hc_post_kernel<true><<<grid, 128, 0, (cudaStream_t) stream>>>(f, f2, x, coef, coef_stride, n_embd, out, collapsed);
     else
-        hc_post_kernel<false><<<grid, 128, 0, (cudaStream_t) stream>>>(f, x, coef, coef_stride, n_embd, out, nullptr);
+        hc_post_kernel<false><<<grid, 128, 0, (cudaStream_t) stream>>>(f, f2, x, coef, coef_stride, n_embd, out, nullptr);
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 

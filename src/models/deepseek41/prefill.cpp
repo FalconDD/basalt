@@ -879,14 +879,24 @@ private:
             cudaEventRecord(ev_[(size_t) il * 3 + 1], st);
             if (Tf > 0) {
                 dump_rows("attn_out", il, pos0 + r1, Tf, cd.attn + (size_t) r1 * n, n, card);
-                hc_post(cd.attn + (size_t) r1 * n, cd.x + (size_t) r1 * 4 * n, cd.coef_a + (size_t) r1 * kHcCoef, kHcCoef, Tf, (int) n, cd.x2 + (size_t) r1 * 4 * n, st);
-
-                // FFN sublayer
                 float* coef_f = cd.coef_f[il & 1];   // consecutive layers alternate the card's two mixes
-                hc_mixes_prompt(cd.x2 + (size_t) r1 * 4 * n, wf(il, "hc_ffn_fn.weight"), wf(il, "hc_ffn_scale.weight"),
-                                wf(il, "hc_ffn_base.weight"), Tf, hca, cd.hc_ws, coef_f + (size_t) r1 * kHcCoef, st);
-                hc_pre_rms_norm(cd.x2 + (size_t) r1 * 4 * n, cd.coef_a + (size_t) r1 * kHcCoef, kHcCoef, wf(il, "ffn_norm.weight"), Tf, (int) n, g_.rms_eps,
-                                cd.cur + (size_t) r1 * n, cd.normed + (size_t) r1 * n, st);
+                if (hc_fuse_env()) {   // the expansion, the FFN's collapse and its norm in one pass over the streams
+                    hc_post_pre_rms_norm(cd.attn + (size_t) r1 * n, nullptr, cd.x + (size_t) r1 * 4 * n,
+                                         cd.coef_a + (size_t) r1 * kHcCoef, kHcCoef, wf(il, "ffn_norm.weight"), Tf, (int) n,
+                                         g_.rms_eps, cd.x2 + (size_t) r1 * 4 * n, cd.cur + (size_t) r1 * n,
+                                         cd.normed + (size_t) r1 * n, st);
+                    hc_mixes_prompt(cd.x2 + (size_t) r1 * 4 * n, wf(il, "hc_ffn_fn.weight"), wf(il, "hc_ffn_scale.weight"),
+                                    wf(il, "hc_ffn_base.weight"), Tf, hca, cd.hc_ws, coef_f + (size_t) r1 * kHcCoef, st);
+                } else {
+                    hc_post(cd.attn + (size_t) r1 * n, cd.x + (size_t) r1 * 4 * n, cd.coef_a + (size_t) r1 * kHcCoef, kHcCoef,
+                            Tf, (int) n, cd.x2 + (size_t) r1 * 4 * n, st);
+                    // FFN sublayer
+                    hc_mixes_prompt(cd.x2 + (size_t) r1 * 4 * n, wf(il, "hc_ffn_fn.weight"), wf(il, "hc_ffn_scale.weight"),
+                                    wf(il, "hc_ffn_base.weight"), Tf, hca, cd.hc_ws, coef_f + (size_t) r1 * kHcCoef, st);
+                    hc_pre_rms_norm(cd.x2 + (size_t) r1 * 4 * n, cd.coef_a + (size_t) r1 * kHcCoef, kHcCoef,
+                                    wf(il, "ffn_norm.weight"), Tf, (int) n, g_.rms_eps, cd.cur + (size_t) r1 * n,
+                                    cd.normed + (size_t) r1 * n, st);
+                }
                 // picture rows select experts with the image bias
                 const float* bias = embd ? wf(il, "exp_probs_b_vl.bias") : nullptr;
                 if (!bias) bias = wf(il, "exp_probs_b.bias");
@@ -907,8 +917,14 @@ private:
                 }
                 dump_rows("ffn_moe_out", il, pos0 + r1, Tf, cd.moe, n, card);
                 dump_rows("ffn_shexp", il, pos0 + r1, Tf, cd.sh, n, card);
-                add(cd.moe, cd.sh, cd.sum, (int) (Tf * n), st);
-                hc_post(cd.sum, cd.x2 + (size_t) r1 * 4 * n, coef_f + (size_t) r1 * kHcCoef, kHcCoef, Tf, (int) n, cd.x + (size_t) r1 * 4 * n, st);
+                if (hc_fuse_env()) {   // the two sums inside the expansion
+                    hc_post(cd.moe, cd.x2 + (size_t) r1 * 4 * n, coef_f + (size_t) r1 * kHcCoef, kHcCoef, Tf, (int) n,
+                            cd.x + (size_t) r1 * 4 * n, st, nullptr, cd.sh);
+                } else {
+                    add(cd.moe, cd.sh, cd.sum, (int) (Tf * n), st);
+                    hc_post(cd.sum, cd.x2 + (size_t) r1 * 4 * n, coef_f + (size_t) r1 * kHcCoef, kHcCoef, Tf, (int) n,
+                            cd.x + (size_t) r1 * 4 * n, st);
+                }
                 dump_rows("l_out", il, pos0 + r1, Tf, cd.x + (size_t) r1 * 4 * n, 4 * n, card);
                 pre_prev = coef_f;
             }
@@ -972,6 +988,16 @@ private:
         }
         rollback.commit = true;
         return true;
+    }
+
+    // BASALT_EXP_HC_FUSE: a prompt chunk's expansions fused with the collapse and norm after them, and the FFN sum
+    // inside its expansion (the same bits)
+    static bool hc_fuse_env() {
+        static const bool on = [] {
+            const char* e = std::getenv("BASALT_EXP_HC_FUSE");
+            return e && e[0] == '1';
+        }();
+        return on;
     }
 
     static bool engram_gpu_env() {
@@ -1082,13 +1108,22 @@ private:
             if (!op_[0]->attention_part(il, pos0 + c0, Tc, r0 - c0, Tx, cd.normed + (size_t) r0 * n, cd.attn + (size_t) r0 * n,
                                         st, err))
                 return fail(err);
-            hc_post(cd.attn + (size_t) r0 * n, x, cd.coef_a + (size_t) r0 * kHcCoef, kHcCoef, Tx, (int) n,
-                    cd.x2 + (size_t) r0 * 4 * n, st);
             float* const coef_f = cd.coef_f[il & 1] + (size_t) r0 * kHcCoef;
-            hc_mixes_prompt(cd.x2 + (size_t) r0 * 4 * n, wf(il, "hc_ffn_fn.weight"), wf(il, "hc_ffn_scale.weight"),
-                            wf(il, "hc_ffn_base.weight"), Tx, hca, cd.hc_ws, coef_f, st);
-            hc_pre_rms_norm(cd.x2 + (size_t) r0 * 4 * n, cd.coef_a + (size_t) r0 * kHcCoef, kHcCoef, wf(il, "ffn_norm.weight"),
-                            Tx, (int) n, g_.rms_eps, cd.cur + (size_t) r0 * n, cd.normed + (size_t) r0 * n, st);
+            if (hc_fuse_env()) {   // the expansion, the FFN's collapse and its norm in one pass over the streams
+                hc_post_pre_rms_norm(cd.attn + (size_t) r0 * n, nullptr, x, cd.coef_a + (size_t) r0 * kHcCoef, kHcCoef,
+                                     wf(il, "ffn_norm.weight"), Tx, (int) n, g_.rms_eps, cd.x2 + (size_t) r0 * 4 * n,
+                                     cd.cur + (size_t) r0 * n, cd.normed + (size_t) r0 * n, st);
+                hc_mixes_prompt(cd.x2 + (size_t) r0 * 4 * n, wf(il, "hc_ffn_fn.weight"), wf(il, "hc_ffn_scale.weight"),
+                                wf(il, "hc_ffn_base.weight"), Tx, hca, cd.hc_ws, coef_f, st);
+            } else {
+                hc_post(cd.attn + (size_t) r0 * n, x, cd.coef_a + (size_t) r0 * kHcCoef, kHcCoef, Tx, (int) n,
+                        cd.x2 + (size_t) r0 * 4 * n, st);
+                hc_mixes_prompt(cd.x2 + (size_t) r0 * 4 * n, wf(il, "hc_ffn_fn.weight"), wf(il, "hc_ffn_scale.weight"),
+                                wf(il, "hc_ffn_base.weight"), Tx, hca, cd.hc_ws, coef_f, st);
+                hc_pre_rms_norm(cd.x2 + (size_t) r0 * 4 * n, cd.coef_a + (size_t) r0 * kHcCoef, kHcCoef,
+                                wf(il, "ffn_norm.weight"), Tx, (int) n, g_.rms_eps, cd.cur + (size_t) r0 * n,
+                                cd.normed + (size_t) r0 * n, st);
+            }
             const float* bias = wf(il, "exp_probs_b.bias");
             const float* nx = cd.normed + (size_t) r0 * n;
             if (Tx >= 256 && n % 32 == 0) {
@@ -1108,6 +1143,11 @@ private:
             int r0, Tx;
             rows_of(s, r0, Tx);
             if (!cd.ffn->pipe_finish(il, s, cd.rw, cd.moe, st, err)) return fail(err);
+            if (hc_fuse_env()) {   // the experts' and the shared expert's rows summed inside the expansion
+                hc_post(cd.moe + (size_t) r0 * n, cd.x2 + (size_t) r0 * 4 * n, cd.coef_f[il & 1] + (size_t) r0 * kHcCoef,
+                        kHcCoef, Tx, (int) n, cd.x + (size_t) r0 * 4 * n, st, nullptr, cd.sh + (size_t) r0 * n);
+                return true;
+            }
             add(cd.moe + (size_t) r0 * n, cd.sh + (size_t) r0 * n, cd.sum + (size_t) r0 * n, (int) (Tx * n), st);
             hc_post(cd.sum + (size_t) r0 * n, cd.x2 + (size_t) r0 * 4 * n, cd.coef_f[il & 1] + (size_t) r0 * kHcCoef, kHcCoef,
                     Tx, (int) n, cd.x + (size_t) r0 * 4 * n, st);

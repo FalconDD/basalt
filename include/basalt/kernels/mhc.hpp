@@ -45,9 +45,10 @@ void hc_pre(const float* x, const float* pre, int pre_stride, int n_tokens, int 
 
 /// With collapsed, also form hc_pre(out, coef) in the same order, before dropping the four streams.
 /// out[T][dst][d] = post[dst]*f[t][d] + sum_src comb[src*4+dst]*x[t][src][d]. post and comb are read from coef
-/// (post at +4, comb at +8, `coef_stride` floats per token). `out` must not alias x or f.
+/// (post at +4, comb at +8, `coef_stride` floats per token). `out` must not alias x or f. With f2, f is read as
+/// f + f2 (the bits of add() then hc_post).
 void hc_post(const float* f, const float* x, const float* coef, int coef_stride, int n_tokens, int n_embd,
-             float* out, void* stream, float* collapsed = nullptr);
+             float* out, void* stream, float* collapsed = nullptr, const float* f2 = nullptr);
 
 // ---- identity connections ---------------------------------------------------------------------------------------------
 // The identity-connection form: a sublayer has 8 mixes (pre 4, post 4) and no cross-stream mix: stream i keeps its own residual,

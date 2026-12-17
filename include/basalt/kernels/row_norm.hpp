@@ -17,6 +17,12 @@ void rms_norm_rows(const float* x, const float* w, int n_tokens, int n, float ep
 void hc_pre_rms_norm(const float* x, const float* pre, int pre_stride, const float* w, int n_tokens, int n, float eps,
                      float* cur, float* out, void* stream, void* q8 = nullptr);
 
+/// hc_post(f (+ f2 when set), x, coef) into xo, then hc_pre_rms_norm of xo with coef's own pre into cur and out (and
+/// q8), in one launch with the bits of those calls. xo must not alias x, f or f2.
+void hc_post_pre_rms_norm(const float* f, const float* f2, const float* x, const float* coef, int coef_stride,
+                          const float* w, int n_tokens, int n, float eps, float* xo, float* cur, float* out, void* stream,
+                          void* q8 = nullptr);
+
 /// out[t][i] = (x[t][i] - mean) * rsqrt(var + eps) * w[i] + b[i], with mean and var over the row in double, in index
 /// order: the arithmetic a host reference does term for term. One thread a row (n up to 4096).
 void layernorm_affine_rows(const float* x, const float* w, const float* b, int n_tokens, int n, float eps, float* out,
